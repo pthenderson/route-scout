@@ -1,0 +1,94 @@
+---
+name: route-scout
+description: >-
+  Reusable road-trip traffic, road incident, and severe weather scout that
+  watches miles ahead along a driving route using Google Maps Routes API,
+  TomTom Traffic Incidents API v5, and National Weather Service active alerts.
+  Supports live GPS tracking via Telegram Live Location and sends concise,
+  voice-assistant-friendly alerts only for impactful issues (15+ min delays,
+  road closures, major crashes, faster alternate routes, or severe weather).
+  Use whenever the user asks to watch a drive/road trip, check traffic or
+  weather ahead on a route, check trip status, or stop road-trip monitoring.
+---
+
+# Route Scout — Road-Trip Traffic, Incident & Weather Monitor
+
+Monitors upcoming traffic jams, faster alternate routes (Google Maps Routes API),
+crashes/closures/construction (TomTom Traffic Incidents API v5), and severe
+driving weather alerts (National Weather Service `api.weather.gov`) ahead of the
+driver's position, with optional deduplicated Telegram notifications and live
+GPS tracking.
+
+## Locations & Setup
+
+- CLI & engine: [route_scout.py](./scripts/route_scout.py) (zero external dependencies; Python 3.10+ stdlib only)
+- Optional Telegram Live Location listener: [telegram_listener.py](./scripts/telegram_listener.py)
+- API key setup instructions: [api-keys.md](./references/api-keys.md)
+- Runtime config & keys: `~/.config/route-scout/.env` (`GOOGLE_MAPS_API_KEY`, `TOMTOM_API_KEY`, optional `TELEGRAM_BOT_TOKEN`, `ROUTE_SCOUT_CHAT_IDS`, `ROUTE_SCOUT_DEFAULT_ORIGIN`, `NWS_USER_AGENT`)
+- Runtime state: `~/.config/route-scout/trip.json`, `state.json`, `live_location.json`
+- Optional Linux background timer: `systemd --user` unit `route-scout.timer` → `route-scout.service` (installed via [install_systemd.sh](./scripts/install_systemd.sh))
+
+If API keys are not configured yet, guide the user through [api-keys.md](./references/api-keys.md).
+
+## Common Workflows
+
+### 1. Start watching a road trip
+If the user mentions a trip on their calendar (or does not specify the exact
+address), check their calendar if a calendar tool is available to pull the
+destination address and departure time.
+
+```bash
+python3 scripts/route_scout.py start \
+  --name "<Trip Name>" \
+  --origin "<Starting City or Address>" \
+  --destination "<Exact Destination Address>" \
+  --lookahead 200 \
+  --delay-min 15 \
+  --interval 10 \
+  --notify
+```
+
+Optional flags:
+- `--via "<City, ST>"` — force comparison/routing through a specific corridor (repeatable)
+- `--hourly-interval 60` — send concise periodic check-ins every N minutes (`0` to disable)
+- `--watch-zones path/to/watch_zones.json` — monitor high-priority corridors (such as mountain passes) from departure until cleared; see [watch_zones.example.json](./examples/watch_zones.example.json)
+- `--avoid-tolls` / `--avoid-highways` — pass route modifiers to Google Routes API
+- `--no-timer` — write trip config without enabling the `systemd --user` timer
+
+If Telegram Live Location is configured, remind the user: when they start
+driving, open their Telegram bot chat and tap **📎 → Location → Share My Live
+Location (8 hours)**. Route Scout automatically reminds the driver if the share
+expires mid-drive and auto-stops within 2 miles of arrival.
+
+### 2. Run an instant pre-departure or mid-trip briefing
+```bash
+python3 scripts/route_scout.py check \
+  --origin "<Starting City or Address>" \
+  --destination "<Exact Destination Address>" \
+  --lookahead 250 \
+  --delay-min 15
+```
+
+Add `--use-live` to use the current Telegram Live Location, `--via "<City, ST>"`
+to test a specific corridor, `--json` for structured output, and `--notify` to
+also push the briefing to Telegram.
+
+### 3. Check status or stop monitoring
+```bash
+python3 scripts/route_scout.py status
+python3 scripts/route_scout.py stop --notify
+```
+
+When using the bundled Telegram listener (`scripts/telegram_listener.py`), users
+can also run `/trip status`, `/trip check`, and `/trip stop` directly inside
+Telegram.
+
+## Alert Thresholds & Guardrails
+- **Defaults:** 200 miles ahead, 15+ min delay, any interstate road closure, major/moderate crashes, faster alternate routes saving 15+ min, and NWS winter/ice/fog/storm/flood/high-wind warnings (filtering out non-driving alerts like Freeze Watches/Frost Advisories and off-interstate local ramp closures).
+- **Update cadence:**
+  - **Trip start (`start`):** Sends a full-route departure briefing (best route, alternate options, and upcoming corridor issues).
+  - **Hourly while driving (`--hourly-interval 60`):** Sends a concise 2–3 line check-in (ETA, miles left, and next 200 mi status) even when everything is clear.
+  - **Urgent alerts (default every 10 min):** Fire immediately when a new or escalated issue appears within the lookahead window (resetting the hourly timer if both coincide so the driver is never double-texted).
+- **Hands-free / voice-readout style:** Drivers often read alerts at a glance or have them read aloud by Siri / Google Assistant. Keep updates cleanly spaced, plain English, and free of raw URLs, raw GPS coordinates, tables, county lists, ISO timestamps, and emoji clutter.
+- **Special Watch Zones (`watch_zones`):** High-priority corridors (like mountain passes) are monitored continuously with NWS hourly forecast checks (snow/sleet/freezing rain/fog/icy rain/high winds) and tighter TomTom incident thresholds.
+- **Deduplication & API safety:** Deduplicates by issue ID and only re-alerts if severity increases or delay worsens by 10+ minutes. Fatal HTTP 400/403/429 responses are latched and alerted once rather than tight-loop retried.

@@ -1,0 +1,28 @@
+[
+  {
+    "name": "I-70 Mountain Corridor (Denver to Vail Pass)",
+    "short_name": "I-70 Mountains",
+    "delay_threshold_min": 8,
+    "road_numbers": ["I-70", "US-6"],
+    "points": [
+      {
+        "label": "Idaho Springs",
+        "lat": 39.7425,
+        "lon": -105.5136,
+        "forecast": true
+      },
+      {
+        "label": "Eisenhower Tunnel",
+        "lat": 39.6786,
+        "lon": -105.9125,
+        "forecast": true
+      },
+      {
+        "label": "Vail Pass",
+        "lat": 39.5303,
+        "lon": -106.2164,
+        "forecast": true
+      }
+    ]
+  }
+]
