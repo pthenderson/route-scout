@@ -25,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ ENV_FILE = CONFIG_DIR / ".env"
 TRIP_FILE = CONFIG_DIR / "trip.json"
 STATE_FILE = CONFIG_DIR / "state.json"
 LIVE_LOC_FILE = CONFIG_DIR / "live_location.json"
+NWS_CACHE_FILE = CONFIG_DIR / "nws_grid_cache.json"
 DEFAULT_NWS_USER_AGENT = "RouteScout/1.0 (personal-roadtrip-monitor; contact=local)"
 
 ROUTES_API_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
@@ -304,6 +305,19 @@ def nearest_route_match(
         if d_km < best_km:
             best_km = d_km
             best_ahead = cum_miles[i]
+    if best_km == float("inf"):
+        # Point is > ~15 mi off the polyline (e.g. an off-corridor watch-zone reference city):
+        # fall back to strided haversine scan so miles_ahead still maps accurately along the route.
+        step = max(1, len(points) // 1000)
+        for i in range(0, len(points), step):
+            d_km = haversine_km(lat, lon, points[i][0], points[i][1])
+            if d_km < best_km:
+                best_km = d_km
+                best_ahead = cum_miles[i]
+        d_last = haversine_km(lat, lon, points[-1][0], points[-1][1])
+        if d_last < best_km:
+            best_km = d_last
+            best_ahead = cum_miles[-1]
     return best_km / KM_PER_MILE, best_ahead
 
 
@@ -426,6 +440,7 @@ class RouteSummary:
     warnings: list[str] = field(default_factory=list)
     route_labels: list[str] = field(default_factory=list)
     route_roads: set[str] = field(default_factory=set)
+    step_profile: list[tuple[float, float]] = field(default_factory=list)
 
     @property
     def delay_minutes(self) -> float:
@@ -536,6 +551,101 @@ def extract_route_roads(route_obj: dict[str, Any]) -> set[str]:
     return roads
 
 
+def extract_step_profile(
+    route_obj: dict[str, Any],
+    total_duration_sec: int,
+    total_distance_meters: int,
+) -> list[tuple[float, float]]:
+    """Build cumulative (miles, elapsed_seconds) waypoints from route steps, scaled to live ETA."""
+    raw: list[tuple[float, float]] = [(0.0, 0.0)]
+    acc_m = 0.0
+    acc_s = 0.0
+    for leg in route_obj.get("legs") or []:
+        for step in leg.get("steps") or []:
+            dm = float(step.get("distanceMeters") or 0.0)
+            ds = float(parse_duration_seconds(step.get("staticDuration")))
+            if dm <= 0.0 and ds <= 0.0:
+                continue
+            acc_m += dm
+            acc_s += ds
+            raw.append((acc_m / 1609.344, acc_s))
+    if len(raw) <= 1 or acc_m <= 0.0 or acc_s <= 0.0:
+        return []
+    target_mi = (total_distance_meters / 1609.344) if total_distance_meters > 0 else raw[-1][0]
+    target_s = float(total_duration_sec) if total_duration_sec > 0 else acc_s
+    mi_scale = target_mi / raw[-1][0] if raw[-1][0] > 0 else 1.0
+    sec_scale = target_s / raw[-1][1] if raw[-1][1] > 0 else 1.0
+    return [(m * mi_scale, s * sec_scale) for m, s in raw]
+
+
+def parse_departure_time(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 / RFC3339 timestamp string into a timezone-aware datetime."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt
+
+
+def resolve_anchor_time(
+    departure_time: str | None,
+    using_live_gps: bool = False,
+    now: datetime | None = None,
+) -> tuple[datetime, bool]:
+    """Return (anchor_dt, is_future_departure) for ETA-matched weather forecasts."""
+    cur = now if now is not None else datetime.now().astimezone()
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    if using_live_gps or not departure_time:
+        return cur, False
+    dep = parse_departure_time(departure_time)
+    if dep is not None and dep > cur + timedelta(minutes=5):
+        return dep, True
+    return cur, False
+
+
+def estimate_eta_seconds(
+    miles_ahead: float,
+    primary: RouteSummary | None,
+    fallback_mph: float = 60.0,
+) -> float:
+    """Estimate travel time in seconds to a point miles_ahead along the route."""
+    if miles_ahead <= 0.0:
+        return 0.0
+    if primary and primary.step_profile and len(primary.step_profile) >= 2:
+        profile = primary.step_profile
+        if miles_ahead >= profile[-1][0]:
+            extra_mi = miles_ahead - profile[-1][0]
+            avg_mph = (profile[-1][0] / (profile[-1][1] / 3600.0)) if profile[-1][1] > 0 else fallback_mph
+            avg_mph = max(20.0, min(80.0, avg_mph))
+            return profile[-1][1] + (extra_mi / avg_mph) * 3600.0
+        for (m0, s0), (m1, s1) in zip(profile, profile[1:]):
+            if m0 <= miles_ahead <= m1:
+                if m1 <= m0:
+                    return s1
+                frac = (miles_ahead - m0) / (m1 - m0)
+                return s0 + frac * (s1 - s0)
+    if primary and primary.distance_miles > 0 and primary.duration_sec > 0:
+        return (miles_ahead / primary.distance_miles) * primary.duration_sec
+    return (miles_ahead / max(fallback_mph, 1.0)) * 3600.0
+
+
+def estimate_arrival_time(
+    anchor_dt: datetime,
+    miles_ahead: float,
+    primary: RouteSummary | None,
+    fallback_mph: float = 60.0,
+) -> datetime:
+    """Estimate arrival datetime at a point miles_ahead from anchor_dt."""
+    return anchor_dt + timedelta(seconds=estimate_eta_seconds(miles_ahead, primary, fallback_mph=fallback_mph))
+
+
 def fetch_google_routes(
     api_key: str,
     origin: str | tuple[float, float],
@@ -575,6 +685,8 @@ def fetch_google_routes(
         "routes.polyline.encodedPolyline",
         "routes.travelAdvisory.speedReadingIntervals",
         "routes.legs.steps.navigationInstruction.instructions",
+        "routes.legs.steps.distanceMeters",
+        "routes.legs.steps.staticDuration",
     ])
     headers = {
         "Content-Type": "application/json",
@@ -589,12 +701,14 @@ def fetch_google_routes(
         pts = decode_polyline(enc) if enc else []
         cum = cumulative_distances_miles(pts)
         advisory = r.get("travelAdvisory") or {}
+        dur_sec = parse_duration_seconds(r.get("duration"))
+        dist_m = int(r.get("distanceMeters") or 0)
         routes.append(
             RouteSummary(
                 description=r.get("description") or "Primary route",
-                duration_sec=parse_duration_seconds(r.get("duration")),
+                duration_sec=dur_sec,
                 static_duration_sec=parse_duration_seconds(r.get("staticDuration")),
-                distance_meters=int(r.get("distanceMeters") or 0),
+                distance_meters=dist_m,
                 encoded_polyline=enc,
                 points=pts,
                 cum_miles=cum,
@@ -602,6 +716,7 @@ def fetch_google_routes(
                 warnings=list(r.get("warnings") or []),
                 route_labels=list(r.get("routeLabels") or []),
                 route_roads=extract_route_roads(r),
+                step_profile=extract_step_profile(r, dur_sec, dist_m),
             )
         )
     return routes
@@ -899,14 +1014,25 @@ def classify_tomtom_incident(
 
 
 # ---------------------------------------------------------------------------
-# Provider 3: National Weather Service Active Alerts (api.weather.gov)
+# Provider 3: National Weather Service Active Alerts & ETA Forecasts (api.weather.gov)
 # ---------------------------------------------------------------------------
+
+_NWS_MEM_GRID_CACHE: dict[str, dict[str, str]] = {}
+_NWS_MEM_HOURLY_CACHE: dict[str, list[dict[str, Any]]] = {}
+
 
 def fetch_nws_alerts_for_points(
     sample_points: list[tuple[float, float, float]],
     user_agent: str = DEFAULT_NWS_USER_AGENT,
+    anchor_dt: datetime | None = None,
+    primary: RouteSummary | None = None,
+    is_future_departure: bool = False,
 ) -> list[AlertIssue]:
-    """Query free NWS Active Alerts along sampled (lat, lon, miles_ahead) points."""
+    """Query free NWS Active Alerts along sampled (lat, lon, miles_ahead) points.
+
+    When anchor_dt is provided, filters out alerts that expire before the user's
+    estimated arrival time at that point and annotates arrival time for distant points.
+    """
     seen_ids: set[str] = set()
     issues: list[AlertIssue] = []
     headers = {
@@ -920,6 +1046,12 @@ def fetch_nws_alerts_for_points(
             data = http_json(url, method="GET", headers=headers, timeout=15)
         except Exception:
             continue
+
+        eta_dt = (
+            estimate_arrival_time(anchor_dt, miles_ahead, primary)
+            if anchor_dt is not None
+            else None
+        )
 
         for feat in data.get("features") or []:
             props = feat.get("properties") or {}
@@ -936,8 +1068,18 @@ def fetch_nws_alerts_for_points(
             if not (is_driving_hazard or severity_raw in ("extreme", "severe")):
                 continue
 
-            seen_ids.add(alert_id)
+            onset = (props.get("onset") or props.get("effective") or "").strip()
             ends = (props.get("ends") or props.get("expires") or "").strip()
+            onset_dt = parse_departure_time(onset)
+            ends_dt = parse_departure_time(ends)
+            if eta_dt is not None and ends_dt is not None and ends_dt < eta_dt - timedelta(minutes=30):
+                # Alert will already have expired before the driver reaches this area.
+                continue
+            if eta_dt is not None and onset_dt is not None and onset_dt > eta_dt + timedelta(hours=3):
+                # Alert does not start until well after the driver clears this area.
+                continue
+
+            seen_ids.add(alert_id)
             sender = (props.get("senderName") or "").replace("NWS ", "").strip()
 
             sev = "critical" if severity_raw == "extreme" else ("high" if severity_raw == "severe" or "warning" in event_lc else "moderate")
@@ -947,6 +1089,8 @@ def fetch_nws_alerts_for_points(
                 detail_bits.append(f"near {sender}")
             if short_end:
                 detail_bits.append(f"until {short_end}")
+            if eta_dt is not None and (miles_ahead >= 15.0 or is_future_departure):
+                detail_bits.append(f"(est. arrival {format_eta_clock(eta_dt)})")
             details = ("Active " + " ".join(detail_bits) + ".") if detail_bits else ""
 
             issues.append(
@@ -966,7 +1110,7 @@ def fetch_nws_alerts_for_points(
 
 
 # ---------------------------------------------------------------------------
-# Special Watch Zones (e.g., Mountain Corridors)
+# ETA-Matched Hourly Weather Forecasts & Special Watch Zones
 # ---------------------------------------------------------------------------
 
 MOUNTAIN_HAZARD_TERMS = (
@@ -979,6 +1123,8 @@ MOUNTAIN_HAZARD_TERMS = (
     "squall",
     "fog",
     "thunder",
+    "hail",
+    "blizzard",
 )
 
 
@@ -987,23 +1133,285 @@ def parse_wind_mph(wind_str: str) -> int:
     return max(nums) if nums else 0
 
 
-def fetch_nws_point_window(
+def classify_hourly_period_hazard(period: dict[str, Any]) -> str | None:
+    """Return a concise hazard description if an NWS hourly period poses a driving hazard."""
+    per_sf = str(period.get("shortForecast") or "").strip()
+    per_lc = per_sf.lower()
+    per_temp = period.get("temperature")
+    wind_mph = parse_wind_mph(str(period.get("windSpeed") or ""))
+    has_precip_hazard = any(term in per_lc for term in MOUNTAIN_HAZARD_TERMS)
+    has_cold_rain = (
+        ("rain" in per_lc or "shower" in per_lc)
+        and isinstance(per_temp, (int, float))
+        and per_temp <= 36
+    )
+    has_high_wind = wind_mph >= 25
+    if has_precip_hazard or has_cold_rain:
+        return per_sf
+    if has_high_wind:
+        return f"gusty winds ({period.get('windSpeed')})"
+    return None
+
+
+def fetch_nws_point_meta(
     lat: float,
     lon: float,
-    hours: int = 6,
     user_agent: str = DEFAULT_NWS_USER_AGENT,
-) -> list[dict[str, Any]]:
-    """Fetch the next few hourly forecast periods from NWS for a point."""
+) -> dict[str, str]:
+    """Resolve and cache NWS grid metadata (forecastHourly URL and City, ST label)."""
+    key = f"{lat:.2f},{lon:.2f}"
+    if key in _NWS_MEM_GRID_CACHE:
+        return _NWS_MEM_GRID_CACHE[key]
+
+    disk_cache = read_json(NWS_CACHE_FILE) or {}
+    cached = disk_cache.get(key)
+    if isinstance(cached, dict) and cached.get("forecastHourly"):
+        meta = {
+            "forecastHourly": str(cached.get("forecastHourly") or ""),
+            "label": str(cached.get("label") or ""),
+        }
+        _NWS_MEM_GRID_CACHE[key] = meta
+        return meta
+
     headers = {
         "User-Agent": user_agent or DEFAULT_NWS_USER_AGENT,
         "Accept": "application/geo+json",
     }
     pts = http_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}", method="GET", headers=headers, timeout=15)
-    hourly_url = ((pts.get("properties") or {}).get("forecastHourly") or "").strip()
+    props = pts.get("properties") or {}
+    hourly_url = str(props.get("forecastHourly") or "").strip()
+    rel = (props.get("relativeLocation") or {}).get("properties") or {}
+    city = str(rel.get("city") or "").strip()
+    state = str(rel.get("state") or "").strip()
+    label = f"{city}, {state}" if (city and state) else (city or "")
+
+    meta = {"forecastHourly": hourly_url, "label": label}
+    if hourly_url:
+        _NWS_MEM_GRID_CACHE[key] = meta
+        try:
+            disk_cache[key] = meta
+            # Keep cache compact
+            if len(disk_cache) > 500:
+                for old_k in list(disk_cache.keys())[:-400]:
+                    disk_cache.pop(old_k, None)
+            atomic_write_json(NWS_CACHE_FILE, disk_cache)
+        except Exception:
+            pass
+    return meta
+
+
+def fetch_nws_hourly_periods(
+    lat: float,
+    lon: float,
+    user_agent: str = DEFAULT_NWS_USER_AGENT,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch full NWS hourly forecast periods (~156h) and City, ST label for a point."""
+    meta = fetch_nws_point_meta(lat, lon, user_agent=user_agent)
+    hourly_url = meta.get("forecastHourly") or ""
+    label = meta.get("label") or ""
     if not hourly_url:
-        return []
+        return [], label
+    if hourly_url in _NWS_MEM_HOURLY_CACHE:
+        return _NWS_MEM_HOURLY_CACHE[hourly_url], label
+    headers = {
+        "User-Agent": user_agent or DEFAULT_NWS_USER_AGENT,
+        "Accept": "application/geo+json",
+    }
     fc = http_json(hourly_url, method="GET", headers=headers, timeout=15)
-    return list(((fc.get("properties") or {}).get("periods") or [])[:hours])
+    periods = list(((fc.get("properties") or {}).get("periods") or []))
+    _NWS_MEM_HOURLY_CACHE[hourly_url] = periods
+    return periods, label
+
+
+def select_periods_for_eta(
+    periods: list[dict[str, Any]],
+    eta_dt: datetime,
+    window_before_hours: int = 1,
+    window_after_hours: int = 1,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Select the NWS hourly period matching eta_dt and a surrounding window.
+
+    Returns (arrival_period, window_periods). Returns (None, []) if eta_dt is
+    beyond the available NWS hourly forecast range.
+    """
+    if not periods:
+        return None, []
+
+    parsed: list[tuple[int, datetime, datetime, dict[str, Any]]] = []
+    for idx, per in enumerate(periods):
+        st = parse_departure_time(str(per.get("startTime") or ""))
+        en = parse_departure_time(str(per.get("endTime") or ""))
+        if st is None:
+            continue
+        if en is None:
+            en = st + timedelta(hours=1)
+        parsed.append((idx, st, en, per))
+
+    if not parsed:
+        return None, []
+
+    first_start = parsed[0][1]
+    last_end = parsed[-1][2]
+    if eta_dt > last_end + timedelta(minutes=30):
+        return None, []
+    if eta_dt < first_start - timedelta(hours=2):
+        return None, []
+
+    match_pos = 0
+    best_diff = float("inf")
+    for pos, (_idx, st, _en, _per) in enumerate(parsed):
+        diff = abs((eta_dt - st).total_seconds())
+        if diff < best_diff:
+            best_diff = diff
+            match_pos = pos
+
+    lo = max(0, match_pos - max(0, window_before_hours))
+    hi = min(len(parsed), match_pos + max(0, window_after_hours) + 1)
+    arrival_period = parsed[match_pos][3]
+    window_periods = [p[3] for p in parsed[lo:hi]]
+    return arrival_period, window_periods
+
+
+def fetch_nws_point_window(
+    lat: float,
+    lon: float,
+    hours: int = 6,
+    user_agent: str = DEFAULT_NWS_USER_AGENT,
+    target_dt: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch NWS hourly forecast periods for a point (matched to target_dt if given)."""
+    periods, _ = fetch_nws_hourly_periods(lat, lon, user_agent=user_agent)
+    if target_dt is not None:
+        _, window = select_periods_for_eta(periods, target_dt, window_before_hours=1, window_after_hours=max(1, hours - 2))
+        return window
+    return periods[:hours]
+
+
+def sample_weather_checkpoints(
+    points: list[tuple[float, float]],
+    cum_miles: list[float],
+    lookahead_miles: float,
+    is_future_departure: bool = False,
+) -> list[tuple[float, float, float]]:
+    """Select representative (lat, lon, miles_ahead) waypoints for ETA-matched weather checks."""
+    if not points or not cum_miles:
+        return []
+    total_mi = cum_miles[-1]
+    if total_mi < 10.0 and not is_future_departure:
+        return []
+
+    max_mi = min(total_mi, lookahead_miles) if lookahead_miles > 0 else total_mi
+    if lookahead_miles > 0:
+        # Driving lookahead (e.g. next 200 mi): sample 2-3 ahead checkpoints (~75 mi, ~150 mi, end)
+        targets = [d for d in (75.0, 150.0, max_mi) if d <= max_mi + 1.0 and d >= 20.0]
+        if not targets and max_mi >= 15.0:
+            targets = [max_mi]
+        # Deduplicate close targets (within 30 mi)
+        deduped: list[float] = []
+        for t in targets:
+            if not deduped or t - deduped[-1] >= 30.0:
+                deduped.append(t)
+        targets = deduped
+    else:
+        # Full-route briefing: pick up to 4 evenly spaced checkpoints ahead + destination
+        if max_mi <= 80.0:
+            targets = [max_mi]
+        else:
+            count = 4 if max_mi >= 350.0 else (3 if max_mi >= 180.0 else 2)
+            step = max_mi / count
+            targets = [step * i for i in range(1, count + 1)]
+
+    samples: list[tuple[float, float, float]] = []
+    for target_mi in targets:
+        best_i = min(range(len(cum_miles)), key=lambda i: abs(cum_miles[i] - target_mi))
+        lat, lon = points[best_i]
+        samples.append((lat, lon, cum_miles[best_i]))
+    return samples
+
+
+def fetch_route_arrival_forecasts(
+    points: list[tuple[float, float]],
+    cum_miles: list[float],
+    anchor_dt: datetime,
+    primary: RouteSummary | None,
+    lookahead_miles: float,
+    is_future_departure: bool = False,
+    user_agent: str = DEFAULT_NWS_USER_AGENT,
+    existing_ids: set[str] | None = None,
+    watch_zone_coords: list[tuple[float, float]] | None = None,
+) -> tuple[list[AlertIssue], list[str]]:
+    """Check NWS hourly weather at estimated arrival time along the route ahead.
+
+    Returns (weather_hazard_issues, concise_eta_weather_summaries).
+    """
+    issues: list[AlertIssue] = []
+    summaries: list[str] = []
+    seen = existing_ids if existing_ids is not None else set()
+    wz_coords = watch_zone_coords or []
+
+    checkpoints = sample_weather_checkpoints(
+        points,
+        cum_miles,
+        lookahead_miles=lookahead_miles,
+        is_future_departure=is_future_departure,
+    )
+    if not checkpoints:
+        return issues, summaries
+
+    for lat, lon, miles_ahead in checkpoints:
+        eta_dt = estimate_arrival_time(anchor_dt, miles_ahead, primary)
+        try:
+            periods, place_label = fetch_nws_hourly_periods(lat, lon, user_agent=user_agent)
+        except Exception:
+            continue
+        arrival_p, window_p = select_periods_for_eta(periods, eta_dt, window_before_hours=1, window_after_hours=1)
+        if not arrival_p:
+            continue
+
+        slot_dt = parse_departure_time(str(arrival_p.get("startTime") or "")) or eta_dt
+        eta_str = format_eta_clock(slot_dt)
+        loc_name = place_label or f"{miles_ahead:.0f} mi ahead"
+        temp = arrival_p.get("temperature")
+        sf = str(arrival_p.get("shortForecast") or "").strip()
+        temp_txt = f"{int(temp)}F" if isinstance(temp, (int, float)) else ""
+        bits = [b for b in (temp_txt, sf) if b]
+        if bits:
+            summaries.append(f"{loc_name} (est. {eta_str}): {', '.join(bits)}")
+
+        # Skip duplicate hazard alert if this checkpoint sits right inside a watch zone
+        near_watch_zone = any(haversine_miles(lat, lon, wz_lat, wz_lon) <= 35.0 for wz_lat, wz_lon in wz_coords)
+        if near_watch_zone:
+            continue
+
+        for per in window_p:
+            hazard = classify_hourly_period_hazard(per)
+            if not hazard:
+                continue
+            per_dt = parse_departure_time(str(per.get("startTime") or "")) or slot_dt
+            per_temp = per.get("temperature")
+            per_temp_txt = f", {int(per_temp)}F" if isinstance(per_temp, (int, float)) else ""
+            bucket_day = per_dt.strftime("%Y%m%d")
+            hid = f"nws_fc:{round(lat, 1)}:{round(lon, 1)}:{bucket_day}:{hashlib.sha1(hazard.lower().encode()).hexdigest()[:8]}"
+            if hid in seen:
+                break
+            seen.add(hid)
+            sev = "high" if any(k in hazard.lower() for k in ("freezing", "ice", "blizzard", "squall", "thunder", "sleet")) else "moderate"
+            issues.append(
+                AlertIssue(
+                    issue_id=hid,
+                    source="nws_forecast",
+                    category="Weather Forecast",
+                    severity=sev,
+                    title=f"Forecast near {loc_name} (est. {format_eta_clock(per_dt)}), {miles_ahead:.0f} mi ahead",
+                    details=f"{hazard}{per_temp_txt} expected around your arrival.",
+                    miles_ahead=miles_ahead,
+                    lat=lat,
+                    lon=lon,
+                )
+            )
+            break
+
+    return issues, summaries
 
 
 def evaluate_watch_zones(
@@ -1013,13 +1421,17 @@ def evaluate_watch_zones(
     full_points: list[tuple[float, float]],
     full_cum_miles: list[float],
     existing_ids: set[str],
+    anchor_dt: datetime | None = None,
+    primary: RouteSummary | None = None,
+    is_future_departure: bool = False,
 ) -> tuple[list[AlertIssue], list[str]]:
     """Monitor high-priority corridors (like mountain passes) with tighter thresholds
-    and NWS hourly forecast checks until the driver clears them."""
+    and ETA-matched NWS hourly forecast checks until the driver clears them."""
     issues: list[AlertIssue] = []
     summaries: list[str] = []
     tomtom_key = (env.get("TOMTOM_API_KEY") or "").strip()
     nws_ua = (env.get("NWS_USER_AGENT") or DEFAULT_NWS_USER_AGENT).strip()
+    effective_anchor = anchor_dt if anchor_dt is not None else datetime.now().astimezone()
 
     for zone in watch_zones:
         name = str(zone.get("name") or "Watch Zone")
@@ -1043,7 +1455,7 @@ def evaluate_watch_zones(
         zone_delay_min = float(zone.get("delay_threshold_min", 8.0))
         zone_roads = {normalize_road_token(r) for r in (zone.get("road_numbers") or [])}
 
-        # 1. NWS active alerts across all watch-zone points
+        # 1. NWS active alerts across all watch-zone points (filtered by arrival ETA)
         nws_samples: list[tuple[float, float, float]] = []
         for lat, lon in zone_coords:
             if full_points:
@@ -1051,44 +1463,58 @@ def evaluate_watch_zones(
             else:
                 ahead = 0.0
             nws_samples.append((lat, lon, ahead))
-        for alert in fetch_nws_alerts_for_points(nws_samples, user_agent=nws_ua):
+        for alert in fetch_nws_alerts_for_points(
+            nws_samples,
+            user_agent=nws_ua,
+            anchor_dt=effective_anchor,
+            primary=primary,
+            is_future_departure=is_future_departure,
+        ):
             if alert.issue_id not in existing_ids:
                 existing_ids.add(alert.issue_id)
                 alert.title = f"{short_name}: {alert.title}"
                 zone_issues.append(alert)
 
-        # 2. NWS hourly forecast check on up to 3 representative mountain points
+        # 2. ETA-matched NWS hourly forecast check on up to 3 representative corridor points
         forecast_pts = [p for p in raw_pts if p.get("forecast", True)][:3]
         temps: list[int] = []
         conds: list[str] = []
+        eta_dts: list[datetime] = []
         hazard_notes: list[str] = []
+        out_of_range = False
         for p in forecast_pts:
             label = str(p.get("label") or short_name)
+            plat, plon = float(p["lat"]), float(p["lon"])
+            if full_points:
+                _, pt_ahead = nearest_route_match(plat, plon, full_points, full_cum_miles)
+            else:
+                pt_ahead = 0.0
+            eta_dt = estimate_arrival_time(effective_anchor, pt_ahead, primary)
             try:
-                periods = fetch_nws_point_window(float(p["lat"]), float(p["lon"]), hours=6, user_agent=nws_ua)
+                periods, _ = fetch_nws_hourly_periods(plat, plon, user_agent=nws_ua)
             except Exception:
                 continue
-            if not periods:
+            arrival_p, window_p = select_periods_for_eta(periods, eta_dt, window_before_hours=1, window_after_hours=1)
+            if not arrival_p:
+                if periods:
+                    out_of_range = True
                 continue
-            now_p = periods[0]
-            if isinstance(now_p.get("temperature"), (int, float)):
-                temps.append(int(now_p["temperature"]))
-            sf = str(now_p.get("shortForecast") or "").strip()
+
+            slot_dt = parse_departure_time(str(arrival_p.get("startTime") or "")) or eta_dt
+            eta_dts.append(slot_dt)
+            if isinstance(arrival_p.get("temperature"), (int, float)):
+                temps.append(int(arrival_p["temperature"]))
+            sf = str(arrival_p.get("shortForecast") or "").strip()
             if sf and sf not in conds:
                 conds.append(sf)
 
-            for per in periods:
-                per_sf = str(per.get("shortForecast") or "").strip()
-                per_lc = per_sf.lower()
-                per_temp = per.get("temperature")
-                wind_mph = parse_wind_mph(str(per.get("windSpeed") or ""))
-                has_precip_hazard = any(term in per_lc for term in MOUNTAIN_HAZARD_TERMS)
-                has_cold_rain = ("rain" in per_lc or "shower" in per_lc) and isinstance(per_temp, (int, float)) and per_temp <= 36
-                has_high_wind = wind_mph >= 25
-                if has_precip_hazard or has_cold_rain or has_high_wind:
-                    reason = per_sf if (has_precip_hazard or has_cold_rain) else f"gusty winds ({per.get('windSpeed')})"
-                    temp_txt = f"{per_temp}F" if isinstance(per_temp, (int, float)) else ""
-                    hazard_notes.append(f"{label}: {reason} {temp_txt}".strip())
+            for per in window_p:
+                reason = classify_hourly_period_hazard(per)
+                if reason:
+                    per_dt = parse_departure_time(str(per.get("startTime") or "")) or slot_dt
+                    per_temp = per.get("temperature")
+                    temp_txt = f"{int(per_temp)}F" if isinstance(per_temp, (int, float)) else ""
+                    hazard_notes.append(f"{label} (est. {format_eta_clock(per_dt)}): {reason} {temp_txt}".strip())
                     break
 
         if hazard_notes:
@@ -1130,15 +1556,20 @@ def evaluate_watch_zones(
 
         issues.extend(zone_issues)
 
-        # Build concise 1-line summary for departure & hourly updates
-        temp_str = ""
-        if temps:
-            lo, hi = min(temps), max(temps)
-            temp_str = f"{lo}F" if lo == hi else f"{lo}-{hi}F"
-        cond_str = conds[0] if conds else "conditions unavailable"
-        status_str = "clear" if not zone_issues else f"{len(zone_issues)} alert(s)"
-        bits = [b for b in (temp_str, cond_str, status_str) if b]
-        summaries.append(f"{short_name}: {', '.join(bits)}.")
+        # Build concise 1-line summary anchored to estimated arrival time
+        eta_label = format_eta_range(eta_dts)
+        zone_header = f"{short_name} ({eta_label})" if eta_label else short_name
+        if out_of_range and not temps and not conds:
+            summaries.append(f"{zone_header}: beyond NWS hourly forecast range.")
+        else:
+            temp_str = ""
+            if temps:
+                lo, hi = min(temps), max(temps)
+                temp_str = f"{lo}F" if lo == hi else f"{lo}-{hi}F"
+            cond_str = conds[0] if conds else "conditions unavailable"
+            status_str = "clear" if not zone_issues else f"{len(zone_issues)} alert(s)"
+            bits = [b for b in (temp_str, cond_str, status_str) if b]
+            summaries.append(f"{zone_header}: {', '.join(bits)}.")
 
     return issues, summaries
 
@@ -1201,6 +1632,51 @@ def format_short_time(iso_str: str) -> str:
         return f"{dt.strftime('%a %b')} {dt.day} at {t_str}"
     except Exception:
         return ""
+
+
+def format_eta_clock(dt: datetime, now: datetime | None = None) -> str:
+    """Format an estimated arrival time concisely for quick reading or voice readout."""
+    ref = (now if now is not None else datetime.now().astimezone())
+    if dt.tzinfo is not None:
+        ref = ref.astimezone(dt.tzinfo)
+    # Round to nearest hour for clean hourly forecast wording
+    rounded = (dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+    hour = rounded.strftime("%I").lstrip("0") or "12"
+    ampm = rounded.strftime("%p")
+    clock = f"{hour} {ampm}"
+    day_diff = (rounded.date() - ref.date()).days
+    if day_diff == 0:
+        return clock
+    if 0 < day_diff <= 6:
+        return f"{rounded.strftime('%a')} {clock}"
+    return f"{rounded.strftime('%b')} {rounded.day} {clock}"
+
+
+def format_eta_range(dts: list[datetime], now: datetime | None = None) -> str:
+    """Format a range of estimated arrival times across a corridor (e.g. 'est. Sat 2-3 PM')."""
+    if not dts:
+        return ""
+    ordered = sorted(dts)
+    lo = (ordered[0] + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+    hi = (ordered[-1] + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+    if lo == hi:
+        return f"est. {format_eta_clock(lo, now=now)}"
+
+    ref = (now if now is not None else datetime.now().astimezone())
+    if lo.tzinfo is not None:
+        ref = ref.astimezone(lo.tzinfo)
+        hi = hi.astimezone(lo.tzinfo)
+
+    lo_h = lo.strftime("%I").lstrip("0") or "12"
+    hi_h = hi.strftime("%I").lstrip("0") or "12"
+    lo_ap, hi_ap = lo.strftime("%p"), hi.strftime("%p")
+    if lo.date() == hi.date():
+        day_diff = (lo.date() - ref.date()).days
+        prefix = "" if day_diff == 0 else (f"{lo.strftime('%a')} " if 0 < day_diff <= 6 else f"{lo.strftime('%b')} {lo.day} ")
+        if lo_ap == hi_ap:
+            return f"est. {prefix}{lo_h}-{hi_h} {hi_ap}"
+        return f"est. {prefix}{lo_h} {lo_ap}-{hi_h} {hi_ap}"
+    return f"est. {format_eta_clock(lo, now=now)}-{format_eta_clock(hi, now=now)}"
 
 
 def severity_badge(severity: str) -> str:
@@ -1297,6 +1773,7 @@ def format_hourly_message(
     issues: list[AlertIssue],
     lookahead_miles: float,
     watch_summaries: list[str] | None = None,
+    weather_summaries: list[str] | None = None,
 ) -> str:
     """Very concise hourly driving check-in designed for quick reading or Siri readout."""
     lines = [f"Hourly Update: {trip_name}", ""]
@@ -1323,8 +1800,11 @@ def format_hourly_message(
     else:
         lines.append(f"Next {lookahead_miles:.0f} mi: All clear.")
 
-    for ws in (watch_summaries or [])[:2]:
-        lines.append(ws)
+    if watch_summaries:
+        for ws in watch_summaries[:2]:
+            lines.append(ws)
+    elif weather_summaries:
+        lines.append(f"Weather ahead: {weather_summaries[0]}.")
     return "\n".join(lines)
 
 
@@ -1337,10 +1817,14 @@ def format_briefing_message(
     detailed: bool = True,
     watch_footer: str | None = None,
     watch_summaries: list[str] | None = None,
+    weather_summaries: list[str] | None = None,
+    departure_label: str | None = None,
 ) -> str:
     """Easy-to-read departure or on-demand briefing (more detail at trip start)."""
     del loc_label
     lines = [f"Route Scout: {trip_name}"]
+    if departure_label:
+        lines.append(f"Planned Departure: {departure_label}")
     if routes:
         best = routes[0]
         delay_str = f", {int(round(best.delay_minutes))} min traffic delay" if best.delay_minutes >= 3 else ", normal traffic"
@@ -1367,6 +1851,12 @@ def format_briefing_message(
         lines.append("Special Watch:")
         for ws in watch_summaries:
             lines.append(f"- {ws}")
+
+    if weather_summaries:
+        lines.append("")
+        lines.append("Weather at ETA:")
+        for wx in weather_summaries[:5]:
+            lines.append(f"- {wx}")
 
     lines.append("")
     if issues:
@@ -1440,14 +1930,19 @@ def run_check(
     avoid_highways: bool = False,
     fallback_points: list[tuple[float, float]] | None = None,
     watch_zones: list[dict[str, Any]] | None = None,
-) -> tuple[list[RouteSummary], list[AlertIssue], list[str], list[str]]:
+    departure_time: str | None = None,
+    using_live_gps: bool = False,
+) -> tuple[list[RouteSummary], list[AlertIssue], list[str], list[str], list[str]]:
     google_key = (env.get("GOOGLE_MAPS_API_KEY") or "").strip()
     tomtom_key = (env.get("TOMTOM_API_KEY") or "").strip()
+    nws_ua = (env.get("NWS_USER_AGENT") or DEFAULT_NWS_USER_AGENT).strip()
+    anchor_dt, is_future_departure = resolve_anchor_time(departure_time, using_live_gps=using_live_gps)
 
     routes: list[RouteSummary] = []
     issues: list[AlertIssue] = []
     warnings: list[str] = []
     watch_summaries: list[str] = []
+    weather_summaries: list[str] = []
 
     if google_key:
         try:
@@ -1465,16 +1960,24 @@ def run_check(
     else:
         warnings.append("GOOGLE_MAPS_API_KEY not set in ~/.config/route-scout/.env (skipping Google Routes).")
 
+    primary = routes[0] if routes else None
+
     # Determine corridor geometry for TomTom & NWS
-    if routes and routes[0].points:
-        full_pts = routes[0].points
-        full_cum = routes[0].cum_miles
+    if primary and primary.points:
+        full_pts = primary.points
+        full_cum = primary.cum_miles
     elif fallback_points:
         full_pts = fallback_points
         full_cum = cumulative_distances_miles(full_pts)
     else:
         full_pts = []
         full_cum = []
+
+    wz_coords: list[tuple[float, float]] = []
+    for wz in (watch_zones or []):
+        for p in (wz.get("points") or []):
+            if "lat" in p and "lon" in p:
+                wz_coords.append((float(p["lat"]), float(p["lon"])))
 
     if full_pts:
         lookahead_pts = slice_lookahead(full_pts, full_cum, lookahead_miles)
@@ -1488,7 +1991,7 @@ def run_check(
                         full_points=full_pts,
                         full_cum_miles=full_cum,
                         delay_threshold_min=delay_threshold_min,
-                        route_roads=routes[0].route_roads if routes else None,
+                        route_roads=primary.route_roads if primary else None,
                     )
                 )
             except Exception as exc:
@@ -1497,8 +2000,29 @@ def run_check(
             warnings.append("TOMTOM_API_KEY not set in ~/.config/route-scout/.env (skipping TomTom incidents).")
 
         sample_pts = sample_points_every_miles(lookahead_pts, interval_miles=45.0)
-        nws_ua = (env.get("NWS_USER_AGENT") or DEFAULT_NWS_USER_AGENT).strip()
-        issues.extend(fetch_nws_alerts_for_points(sample_pts, user_agent=nws_ua))
+        issues.extend(
+            fetch_nws_alerts_for_points(
+                sample_pts,
+                user_agent=nws_ua,
+                anchor_dt=anchor_dt,
+                primary=primary,
+                is_future_departure=is_future_departure,
+            )
+        )
+
+        existing_ids = {i.issue_id for i in issues}
+        fc_issues, weather_summaries = fetch_route_arrival_forecasts(
+            points=full_pts,
+            cum_miles=full_cum,
+            anchor_dt=anchor_dt,
+            primary=primary,
+            lookahead_miles=lookahead_miles,
+            is_future_departure=is_future_departure,
+            user_agent=nws_ua,
+            existing_ids=existing_ids,
+            watch_zone_coords=wz_coords,
+        )
+        issues.extend(fc_issues)
 
     if watch_zones:
         existing_ids = {i.issue_id for i in issues}
@@ -1509,10 +2033,13 @@ def run_check(
             full_points=full_pts,
             full_cum_miles=full_cum,
             existing_ids=existing_ids,
+            anchor_dt=anchor_dt,
+            primary=primary,
+            is_future_departure=is_future_departure,
         )
         issues.extend(wz_issues)
 
-    return routes, issues, warnings, watch_summaries
+    return routes, issues, warnings, watch_summaries, weather_summaries
 
 
 # ---------------------------------------------------------------------------
@@ -1591,8 +2118,19 @@ def cmd_check(args: argparse.Namespace) -> int:
         if args.watch_zones
         else (trip.get("watch_zones") if not args.destination else None)
     )
+    if args.departure_time is not None and args.departure_time.strip():
+        if parse_departure_time(args.departure_time) is None:
+            print(f"Error: invalid --departure-time '{args.departure_time}'. Use ISO-8601, e.g. 2026-12-26T10:00:00-05:00.", file=sys.stderr)
+            return 2
+    departure_time = (
+        args.departure_time
+        if args.departure_time is not None
+        else (trip.get("departure_time") if not args.destination else None)
+    )
+    using_live = loc_label.startswith("Live GPS")
+    anchor_dt, is_future_dep = resolve_anchor_time(departure_time, using_live_gps=using_live)
 
-    routes, issues, warnings, watch_summaries = run_check(
+    routes, issues, warnings, watch_summaries, weather_summaries = run_check(
         origin=origin,
         destination=dest_arg,
         env=env,
@@ -1602,9 +2140,12 @@ def cmd_check(args: argparse.Namespace) -> int:
         avoid_tolls=args.avoid_tolls,
         avoid_highways=args.avoid_highways,
         watch_zones=watch_zones,
+        departure_time=departure_time,
+        using_live_gps=using_live,
     )
 
     name = args.name or trip.get("name") or dest_arg
+    dep_label = format_short_time(anchor_dt.isoformat()) if is_future_dep else None
     msg = format_briefing_message(
         name,
         routes,
@@ -1612,6 +2153,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         loc_label,
         warnings,
         watch_summaries=watch_summaries,
+        weather_summaries=weather_summaries,
+        departure_label=dep_label,
     )
     print(msg)
 
@@ -1619,6 +2162,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         print("\n---JSON---")
         print(json.dumps({
             "issues": [i.to_dict() for i in issues],
+            "watch_summaries": watch_summaries,
+            "weather_summaries": weather_summaries,
             "warnings": warnings,
         }, indent=2))
 
@@ -1648,10 +2193,22 @@ def cmd_start(args: argparse.Namespace) -> int:
             if prev_trip.get("destination") == args.destination and isinstance(prev_trip.get("watch_zones"), list)
             else []
         )
+    if args.departure_time is not None:
+        dep_val = args.departure_time.strip() or None
+        if dep_val and parse_departure_time(dep_val) is None:
+            print(f"Error: invalid --departure-time '{dep_val}'. Use ISO-8601, e.g. 2026-12-26T10:00:00-05:00.", file=sys.stderr)
+            return 2
+    else:
+        dep_val = (
+            prev_trip.get("departure_time")
+            if prev_trip.get("destination") == args.destination
+            else None
+        )
     trip = {
         "name": args.name or args.destination,
         "origin": origin_val,
         "destination": args.destination,
+        "departure_time": dep_val,
         "intermediates": args.via or [],
         "lookahead_miles": args.lookahead,
         "delay_threshold_min": args.delay_min,
@@ -1677,7 +2234,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         )
     else:
         origin, loc_label, _ = resolve_live_origin(trip)
-        routes, issues, warnings, watch_summaries = run_check(
+        using_live = loc_label.startswith("Live GPS")
+        anchor_dt, is_future_dep = resolve_anchor_time(trip.get("departure_time"), using_live_gps=using_live)
+        routes, issues, warnings, watch_summaries, weather_summaries = run_check(
             origin=origin,
             destination=trip["destination"],
             env=env,
@@ -1687,6 +2246,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             avoid_tolls=trip["avoid_tolls"],
             avoid_highways=trip["avoid_highways"],
             watch_zones=trip.get("watch_zones") or None,
+            departure_time=trip.get("departure_time"),
+            using_live_gps=using_live,
         )
         # Seed only issues already inside the live lookahead window so the next tick doesn't repeat them
         for issue in issues:
@@ -1697,11 +2258,12 @@ def cmd_start(args: argparse.Namespace) -> int:
                     "delay_minutes": issue.delay_minutes or 0.0,
                     "notified_at": now_ts,
                 }
-        live_hint = "" if loc_label.startswith("Live GPS") else "\nShare 8-hour Live Location in Telegram when you hit the road."
+        live_hint = "" if using_live else "\nShare 8-hour Live Location in Telegram when you hit the road."
         footer = (
             f"Live Watch: Checking {trip['lookahead_miles']:.0f} mi ahead every {trip['interval_minutes']} min"
             f"{hourly_note}.{live_hint}"
         )
+        dep_label = format_short_time(anchor_dt.isoformat()) if is_future_dep else None
         msg = format_briefing_message(
             trip["name"],
             routes,
@@ -1711,6 +2273,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             detailed=True,
             watch_footer=footer,
             watch_summaries=watch_summaries,
+            weather_summaries=weather_summaries,
+            departure_label=dep_label,
         )
 
     atomic_write_json(STATE_FILE, {
@@ -1749,7 +2313,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
     elif not expired_live and loc_label.startswith("Live GPS"):
         state["expiry_reminded"] = False
 
-    routes, issues, warnings, watch_summaries = run_check(
+    using_live = loc_label.startswith("Live GPS")
+    routes, issues, warnings, watch_summaries, weather_summaries = run_check(
         origin=origin,
         destination=trip["destination"],
         env=env,
@@ -1759,6 +2324,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
         avoid_tolls=bool(trip.get("avoid_tolls", False)),
         avoid_highways=bool(trip.get("avoid_highways", False)),
         watch_zones=trip.get("watch_zones") or None,
+        departure_time=trip.get("departure_time"),
+        using_live_gps=using_live,
     )
 
     primary = routes[0] if routes else None
@@ -1816,6 +2383,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
             issues,
             float(trip.get("lookahead_miles", 200)),
             watch_summaries=watch_summaries,
+            weather_summaries=weather_summaries,
         )
         state["last_hourly_at"] = now_ts
         if not args.dry_run:
@@ -1852,6 +2420,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
         hourly_m = int(trip.get("hourly_interval_minutes", 60))
         hourly_str = f"every {hourly_m}m" if hourly_m > 0 else "off"
         print(f"  Active Trip:           {trip.get('name')} → {trip.get('destination')}")
+        if trip.get("departure_time"):
+            dep_dt = parse_departure_time(trip.get("departure_time"))
+            if dep_dt:
+                print(f"  Planned Departure:     {format_short_time(dep_dt.isoformat())}")
         print(f"  Settings:              alerts every {trip.get('interval_minutes')}m | hourly check-in: {hourly_str} | {trip.get('lookahead_miles')} mi ahead | {trip.get('delay_threshold_min')}+ min delay")
         for wz in trip.get("watch_zones") or []:
             print(f"  Watch Zone:            {wz.get('name')}")
@@ -1903,6 +2475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--avoid-tolls", action="store_true")
     p_check.add_argument("--avoid-highways", action="store_true")
     p_check.add_argument("--use-live", action="store_true", help="Use active Telegram Live Location if available")
+    p_check.add_argument("--departure-time", default=None, help="Planned departure time in ISO-8601 (e.g. '2026-12-26T10:00:00-05:00') for ETA-matched weather")
     p_check.add_argument("--watch-zones", help="Optional path to watch zones JSON file")
     p_check.add_argument("--notify", action="store_true", help="Also send briefing to Telegram")
     p_check.add_argument("--json", action="store_true", help="Append JSON issues output")
@@ -1912,6 +2485,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--origin", default="", help="Fallback origin before Live Location starts (or set ROUTE_SCOUT_DEFAULT_ORIGIN)")
     p_start.add_argument("--destination", required=True, help="Destination address")
     p_start.add_argument("--name", help="Friendly trip name")
+    p_start.add_argument("--departure-time", default=None, help="Planned departure time in ISO-8601 (e.g. '2026-12-26T10:00:00-05:00') for ETA-matched pre-departure weather")
     p_start.add_argument("--via", action="append", help="Optional intermediate waypoint(s)")
     p_start.add_argument("--watch-zones", help="Optional path to watch zones JSON file (see examples/watch_zones.example.json)")
     p_start.add_argument("--lookahead", type=float, default=200.0, help="Miles ahead to scan (default: 200)")

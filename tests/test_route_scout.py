@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -210,6 +211,198 @@ class TestRouteScout(unittest.TestCase):
                 self.assertEqual(loaded["TOMTOM_API_KEY"], "override")
             finally:
                 rs.ENV_FILE = orig_env_file
+
+    def test_resolve_anchor_time(self) -> None:
+        tz = timezone(timedelta(hours=-5))
+        now = datetime(2026, 12, 24, 12, 0, tzinfo=tz)
+        future_iso = "2026-12-26T10:00:00-05:00"
+
+        # Pre-departure with future time -> anchors to departure time
+        anchor, is_future = rs.resolve_anchor_time(future_iso, using_live_gps=False, now=now)
+        self.assertTrue(is_future)
+        self.assertEqual(anchor, datetime(2026, 12, 26, 10, 0, tzinfo=tz))
+
+        # Live GPS active -> always anchors to now even if departure_time is future
+        anchor_live, is_future_live = rs.resolve_anchor_time(future_iso, using_live_gps=True, now=now)
+        self.assertFalse(is_future_live)
+        self.assertEqual(anchor_live, now)
+
+        # Past departure time -> anchors to now
+        anchor_past, is_future_past = rs.resolve_anchor_time("2026-12-24T09:00:00-05:00", using_live_gps=False, now=now)
+        self.assertFalse(is_future_past)
+        self.assertEqual(anchor_past, now)
+
+    def test_eta_estimation_with_step_profile(self) -> None:
+        route_obj = {
+            "legs": [{
+                "steps": [
+                    {"distanceMeters": 16093.44, "staticDuration": "1200s"},   # 10 mi in 20 min (city)
+                    {"distanceMeters": 160934.4, "staticDuration": "5400s"},   # 100 mi in 90 min (highway)
+                ]
+            }]
+        }
+        profile = rs.extract_step_profile(route_obj, total_duration_sec=6600, total_distance_meters=177028)
+        primary = rs.RouteSummary(
+            description="I-70 W",
+            duration_sec=6600,
+            static_duration_sec=6600,
+            distance_meters=177028,
+            encoded_polyline="",
+            points=[],
+            cum_miles=[],
+            speed_intervals=[],
+            step_profile=profile,
+        )
+        # At 10 miles -> ~20 min (1200s), at 60 miles -> 20 min + 45 min = 65 min (3900s)
+        self.assertAlmostEqual(rs.estimate_eta_seconds(10.0, primary), 1200.0, delta=15.0)
+        self.assertAlmostEqual(rs.estimate_eta_seconds(60.0, primary), 3900.0, delta=25.0)
+
+    def test_select_periods_for_eta(self) -> None:
+        tz = timezone(timedelta(hours=-5))
+        base = datetime(2026, 12, 26, 10, 0, tzinfo=tz)
+        periods = []
+        for h in range(10):
+            st = base + timedelta(hours=h)
+            en = st + timedelta(hours=1)
+            periods.append({
+                "startTime": st.isoformat(),
+                "endTime": en.isoformat(),
+                "temperature": 40 - h,
+                "shortForecast": "Light Snow" if h == 4 else "Partly Sunny",
+                "windSpeed": "10 mph",
+            })
+
+        # ETA 4h15m after base (2:15 PM) -> should match hour index 4 (2-3 PM) with ±1h window [3, 4, 5]
+        eta = base + timedelta(hours=4, minutes=15)
+        arrival, window = rs.select_periods_for_eta(periods, eta, window_before_hours=1, window_after_hours=1)
+        self.assertIsNotNone(arrival)
+        assert arrival is not None
+        self.assertEqual(arrival["temperature"], 36)
+        self.assertEqual(arrival["shortForecast"], "Light Snow")
+        self.assertEqual(len(window), 3)
+
+        # ETA beyond forecast horizon -> returns (None, [])
+        far_eta = base + timedelta(hours=24)
+        arrival_far, window_far = rs.select_periods_for_eta(periods, far_eta)
+        self.assertIsNone(arrival_far)
+        self.assertEqual(window_far, [])
+
+    def test_nws_alerts_filtered_by_arrival_eta(self) -> None:
+        tz = timezone(timedelta(hours=-5))
+        anchor = datetime(2026, 12, 26, 10, 0, tzinfo=tz)  # Arrive 180 mi away at ~1:00 PM (at 60 mph)
+        fake_response = {
+            "features": [
+                {
+                    "properties": {
+                        "id": "expired-before-eta",
+                        "event": "Dense Fog Advisory",
+                        "severity": "Moderate",
+                        "onset": "2026-12-26T06:00:00-05:00",
+                        "ends": "2026-12-26T11:00:00-05:00",
+                        "senderName": "NWS Denver CO",
+                    }
+                },
+                {
+                    "properties": {
+                        "id": "active-at-eta",
+                        "event": "Winter Weather Advisory",
+                        "severity": "Severe",
+                        "onset": "2026-12-26T12:00:00-05:00",
+                        "ends": "2026-12-26T18:00:00-05:00",
+                        "senderName": "NWS Grand Junction CO",
+                    }
+                },
+                {
+                    "properties": {
+                        "id": "starts-way-after-eta",
+                        "event": "Winter Storm Watch",
+                        "severity": "Severe",
+                        "onset": "2026-12-27T06:00:00-05:00",
+                        "ends": "2026-12-27T18:00:00-05:00",
+                        "senderName": "NWS Grand Junction CO",
+                    }
+                },
+            ]
+        }
+        with mock.patch.object(rs, "http_json", return_value=fake_response):
+            issues = rs.fetch_nws_alerts_for_points(
+                [(37.78, -81.19, 180.0)],
+                anchor_dt=anchor,
+                primary=None,
+                is_future_departure=True,
+            )
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].issue_id, "nws:active-at-eta")
+        self.assertIn("est. arrival", issues[0].details)
+
+    def test_watch_zone_uses_arrival_eta_forecast(self) -> None:
+        tz = timezone(timedelta(hours=-5))
+        anchor = datetime(2026, 12, 26, 10, 0, tzinfo=tz)
+        # 240 miles away at 60 mph -> arrival at 2:00 PM (hour index 4)
+        pts = [(41.0 - i * 0.05, -81.0) for i in range(70)]
+        cum = rs.cumulative_distances_miles(pts)
+        target_pt = pts[-1]  # ~238 miles ahead
+
+        periods = []
+        for h in range(8):
+            st = anchor + timedelta(hours=h)
+            en = st + timedelta(hours=1)
+            periods.append({
+                "startTime": st.isoformat(),
+                "endTime": en.isoformat(),
+                "temperature": 31 if h == 4 else 52,
+                "shortForecast": "Snow Showers" if h == 4 else "Sunny",
+                "windSpeed": "12 mph",
+            })
+
+        zone = {
+            "name": "Mountain Pass",
+            "short_name": "Mountain Pass",
+            "points": [{"label": "Summit", "lat": target_pt[0], "lon": target_pt[1], "forecast": True}],
+            "road_numbers": ["I-70"],
+        }
+        with mock.patch.object(rs, "fetch_nws_alerts_for_points", return_value=[]), \
+             mock.patch.object(rs, "fetch_nws_hourly_periods", return_value=(periods, "Summit, CO")):
+            issues, summaries = rs.evaluate_watch_zones(
+                watch_zones=[zone],
+                env={},
+                origin="Denver, CO",
+                full_points=pts,
+                full_cum_miles=cum,
+                existing_ids=set(),
+                anchor_dt=anchor,
+                primary=None,
+                is_future_departure=True,
+            )
+
+        self.assertEqual(len(issues), 1)
+        self.assertIn("Snow Showers", issues[0].details)
+        self.assertIn("31F", issues[0].details)
+        self.assertIn("2 PM", issues[0].details)
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("31F", summaries[0])
+        self.assertIn("2 PM", summaries[0])
+
+    def test_format_eta_clock_and_range(self) -> None:
+        tz = timezone(timedelta(hours=-5))
+        now = datetime(2026, 12, 24, 12, 0, tzinfo=tz)
+        same_day = datetime(2026, 12, 24, 14, 10, tzinfo=tz)
+        sat_2pm = datetime(2026, 12, 26, 14, 0, tzinfo=tz)
+        sat_3pm = datetime(2026, 12, 26, 15, 0, tzinfo=tz)
+
+        self.assertEqual(rs.format_eta_clock(same_day, now=now), "2 PM")
+        self.assertEqual(rs.format_eta_clock(sat_2pm, now=now), "Sat 2 PM")
+        self.assertEqual(rs.format_eta_range([sat_2pm, sat_3pm], now=now), "est. Sat 2-3 PM")
+        self.assertEqual(rs.format_eta_range([sat_2pm], now=now), "est. Sat 2 PM")
+
+    def test_nearest_route_match_off_corridor_point(self) -> None:
+        # Straight north-south corridor along lon -81.0 from lat 41.0 down to 36.0 (~345 mi)
+        pts = [(41.0 - i * 0.1, -81.0) for i in range(51)]
+        cum = rs.cumulative_distances_miles(pts)
+        # Reference city ~38 miles east of corridor near lat 37.2 (outside 0.30 deg fast bbox)
+        dist_mi, ahead_mi = rs.nearest_route_match(37.2, -80.3, pts, cum)
+        self.assertGreater(dist_mi, 30.0)
+        self.assertAlmostEqual(ahead_mi, 262.0, delta=10.0)
 
 
 if __name__ == "__main__":

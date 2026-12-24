@@ -8,7 +8,7 @@ Zero third-party Python dependencies (Python 3.10+ standard library only).
 
 1. **Google Maps Routes API (`computeRoutes`)**: Live traffic-aware ETA vs. static duration, `TRAFFIC_JAM` segments along your route polyline, and faster alternate routes saving 15+ minutes.
 2. **TomTom Traffic Incidents API v5 (`incidentDetails`)**: Real-time crashes, road closures, lane closures, construction, ice/flooding hazards, and delay estimates — automatically tiled under TomTom's 10,000 km² bbox limit and filtered to incidents actually on your route.
-3. **National Weather Service (`api.weather.gov`)**: Free severe driving weather alerts (winter storms, ice, dense fog, high winds, flash floods, severe thunderstorms) along the corridor ahead, plus hourly forecasts for optional high-priority Watch Zones (like mountain passes).
+3. **National Weather Service (`api.weather.gov`)**: Free severe driving weather alerts (winter storms, ice, dense fog, high winds, flash floods, severe thunderstorms) filtered to your estimated arrival window, plus **ETA-matched hourly forecasts** along the route ahead and in optional high-priority Watch Zones (like mountain passes) — always forecasting conditions for the time you are estimated to reach each location.
 4. **Optional Telegram Alerts & Live GPS Tracking**: Concise, plain-English alerts formatted for quick reading or voice readout (Siri / Google Assistant), with automatic Live Location tracking, 8-hour expiry reminders, and auto-stop on arrival.
 
 ## Quick Start
@@ -58,9 +58,12 @@ python3 scripts/route_scout.py status
 python3 scripts/route_scout.py check \
   --origin "Denver, CO" \
   --destination "Salt Lake City, UT" \
+  --departure-time "2026-12-26T10:00:00-07:00" \
   --lookahead 200 \
   --delay-min 15
 ```
+
+Pass `--departure-time` (ISO-8601) when checking before you leave so Route Scout anchors every waypoint's weather forecast to your estimated arrival time there. While driving (or once live GPS sharing begins), it automatically anchors to your live ETA from now.
 
 Compare a specific alternate corridor with `--via`:
 ```bash
@@ -103,7 +106,7 @@ python3 scripts/route_scout.py stop --notify
 
 ## Special Watch Zones (Mountain Passes & Critical Corridors)
 
-If your trip crosses a weather-sensitive corridor (like a high-elevation mountain pass), pass a JSON file with `--watch-zones` so Route Scout monitors it from departure until you clear it — checking NWS hourly forecasts (snow, freezing rain, fog, cold rain, high winds) and tighter TomTom incident thresholds:
+If your trip crosses a weather-sensitive corridor (like a high-elevation mountain pass), pass a JSON file with `--watch-zones` so Route Scout monitors it from departure until you clear it — checking **ETA-matched** NWS hourly forecasts for when you will reach each pass (snow, freezing rain, fog, cold rain, high winds) and tighter TomTom incident thresholds:
 
 ```bash
 python3 scripts/route_scout.py start \
