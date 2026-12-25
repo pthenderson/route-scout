@@ -404,6 +404,106 @@ class TestRouteScout(unittest.TestCase):
         self.assertGreater(dist_mi, 30.0)
         self.assertAlmostEqual(ahead_mi, 262.0, delta=10.0)
 
+    def test_encode_polyline_roundtrip_and_slice(self) -> None:
+        pts = [(38.5, -120.2), (40.7, -120.95), (43.252, -126.453)]
+        enc = rs.encode_polyline(pts)
+        decoded = rs.decode_polyline(enc)
+        self.assertEqual(len(decoded), 3)
+        for (la1, lo1), (la2, lo2) in zip(pts, decoded):
+            self.assertAlmostEqual(la1, la2, places=4)
+            self.assertAlmostEqual(lo1, lo2, places=4)
+
+        corridor = [(39.0 + i * 0.05, -105.0) for i in range(100)]
+        cum = rs.cumulative_distances_miles(corridor)
+        seg, s_mi, e_mi = rs.slice_route_segment(corridor, cum, 50.0, 150.0, max_points=20)
+        self.assertLessEqual(len(seg), 20)
+        self.assertGreaterEqual(s_mi, 49.0)
+        self.assertLessEqual(e_mi, 151.0)
+
+    def test_parse_range_spec(self) -> None:
+        self.assertEqual(rs.parse_range_spec("6-11"), (6.0, 11.0))
+        self.assertEqual(rs.parse_range_spec("6-11h"), (6.0, 11.0))
+        self.assertEqual(rs.parse_range_spec("300..600 mi"), (300.0, 600.0))
+        self.assertEqual(rs.parse_range_spec("150"), (0.0, 150.0))
+        self.assertIsNone(rs.parse_range_spec(""))
+        with self.assertRaises(ValueError):
+            rs.parse_range_spec("invalid")
+
+    def test_fetch_places_along_route_and_format(self) -> None:
+        tz = timezone(timedelta(hours=-7))
+        anchor = datetime(2026, 12, 26, 10, 0, tzinfo=tz)
+        pts = [(39.7 + i * 0.05, -105.0) for i in range(60)]
+        cum = rs.cumulative_distances_miles(pts)
+        primary = rs.RouteSummary(
+            description="I-70 W",
+            duration_sec=int(cum[-1] * 60),  # 60 mph
+            static_duration_sec=int(cum[-1] * 60),
+            distance_meters=int(cum[-1] * 1609.344),
+            encoded_polyline="",
+            points=pts,
+            cum_miles=cum,
+            speed_intervals=[],
+        )
+        fake_resp = {
+            "places": [
+                {
+                    "id": "p-closed",
+                    "displayName": {"text": "Closed Hotel"},
+                    "businessStatus": "CLOSED_PERMANENTLY",
+                    "location": {"latitude": pts[20][0], "longitude": pts[20][1]},
+                    "rating": 4.9,
+                },
+                {
+                    "id": "p-far",
+                    "displayName": {"text": "Far Off-Route Hotel"},
+                    "businessStatus": "OPERATIONAL",
+                    "location": {"latitude": pts[25][0], "longitude": pts[25][1] + 0.3},
+                    "rating": 4.7,
+                },
+                {
+                    "id": "p-good",
+                    "displayName": {"text": "Fairfield by Marriott Mountain Pass"},
+                    "businessStatus": "OPERATIONAL",
+                    "shortFormattedAddress": "100 Main St, Silverthorne, CO",
+                    "nationalPhoneNumber": "(970) 555-0100",
+                    "location": {"latitude": pts[30][0], "longitude": pts[30][1] + 0.005},
+                    "rating": 4.5,
+                    "userRatingCount": 420,
+                    "currentOpeningHours": {"openNow": True},
+                },
+            ],
+            "routingSummaries": [
+                {"legs": []},
+                {"legs": []},
+                {
+                    "legs": [
+                        {"duration": f"{int(cum[30] * 60) + 180}s", "distanceMeters": int(cum[30] * 1609.344) + 500},
+                        {"duration": f"{int((cum[-1] - cum[30]) * 60) + 120}s", "distanceMeters": int((cum[-1] - cum[30]) * 1609.344) + 500},
+                    ]
+                },
+            ],
+        }
+        with mock.patch.object(rs, "http_json", return_value=fake_resp):
+            stops = rs.fetch_places_along_route(
+                api_key="test-key",
+                query="Marriott",
+                primary=primary,
+                anchor_dt=anchor,
+                min_rating=4.0,
+                max_off_route_miles=5.0,
+                limit=5,
+            )
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0].name, "Fairfield by Marriott Mountain Pass")
+        self.assertAlmostEqual(stops[0].detour_minutes or 0.0, 5.0, delta=1.0)
+
+        msg = rs.format_find_message("Marriott", "Ski Weekend Drive", primary, stops, "Full route")
+        self.assertIn("Route Scout Find: Marriott", msg)
+        self.assertIn("Fairfield by Marriott Mountain Pass", msg)
+        self.assertIn("4.5 stars (420)", msg)
+        self.assertIn("+5 min detour", msg)
+        self.assertIn("(970) 555-0100", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

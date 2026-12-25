@@ -3,7 +3,7 @@
 
 Captures Telegram Live Location updates (`message.location` and `edited_message.location`)
 into `~/.config/route-scout/live_location.json` and responds to `/trip status`,
-`/trip check`, and `/trip stop` from allowlisted chat IDs.
+`/trip check`, `/trip find`, and `/trip stop` from allowlisted chat IDs.
 
 Uses only the Python 3 standard library.
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -159,17 +160,52 @@ def handle_update(token: str, allowed_ids: set[int], update: dict[str, Any]) -> 
 
     parts = text.split()
     sub = parts[1].lower() if len(parts) > 1 else "status"
+    rest = parts[2:]
     if sub == "status":
         send_reply(token, int(chat_id), run_cli(["status"]))
     elif sub == "check":
         send_reply(token, int(chat_id), run_cli(["check", "--use-live"]))
+    elif sub == "find":
+        if not rest:
+            send_reply(
+                token,
+                int(chat_id),
+                "Usage: /trip find <query> [6-11h | 100mi | 4+ | open]\n"
+                "Examples:\n"
+                "- /trip find Marriott 6-11h 4+\n"
+                "- /trip find coffee 50mi open",
+            )
+            return
+        query_parts: list[str] = []
+        extra_flags: list[str] = []
+        for tok in rest:
+            low = tok.lower()
+            if low == "open":
+                extra_flags.append("--open-now")
+            elif re.fullmatch(r"\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?(?:h|hr|hrs)", low):
+                extra_flags.extend(["--hours", re.sub(r"(hrs|hr|h)$", "", low)])
+            elif re.fullmatch(r"\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?mi", low):
+                extra_flags.extend(["--miles", low[:-2]])
+            elif re.fullmatch(r"[1-5](?:\.\d+)?\+", low):
+                extra_flags.extend(["--min-rating", low[:-1]])
+            else:
+                query_parts.append(tok)
+        if not query_parts:
+            send_reply(token, int(chat_id), "Please include what to search for, e.g. /trip find Marriott 6-11h")
+            return
+        send_reply(token, int(chat_id), run_cli(["find", *query_parts, "--use-live", *extra_flags]))
     elif sub == "stop":
         send_reply(token, int(chat_id), run_cli(["stop"]))
     else:
         send_reply(
             token,
             int(chat_id),
-            "Route Scout commands:\n- /trip status\n- /trip check\n- /trip stop\n\nShare Live Location (8 hours) to update your GPS automatically.",
+            "Route Scout commands:\n"
+            "- /trip status\n"
+            "- /trip check\n"
+            "- /trip find <query> [6-11h|100mi|4+|open]\n"
+            "- /trip stop\n\n"
+            "Share Live Location (8 hours) to update your GPS automatically.",
         )
 
 

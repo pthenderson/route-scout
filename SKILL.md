@@ -1,15 +1,17 @@
 ---
 name: route-scout
 description: >-
-  Reusable road-trip traffic, road incident, and severe weather scout that
-  watches miles ahead along a driving route using Google Maps Routes API,
-  TomTom Traffic Incidents API v5, and National Weather Service ETA-matched
-  hourly forecasts and active alerts. Supports live GPS tracking via Telegram
-  Live Location and sends concise, voice-assistant-friendly alerts only for
-  impactful issues (15+ min delays, road closures, major crashes, faster
-  alternate routes, or hazardous weather at your estimated arrival time).
-  Use whenever the user asks to watch a drive/road trip, check traffic or
-  weather ahead on a route, check trip status, or stop road-trip monitoring.
+  Reusable road-trip traffic, road incident, severe weather, and stop-finder
+  scout that watches miles ahead along a driving route using Google Maps Routes
+  API, Google Places API (New) Search Along Route, TomTom Traffic Incidents API
+  v5, and National Weather Service ETA-matched hourly forecasts and active
+  alerts. Supports live GPS tracking via Telegram Live Location and sends
+  concise, voice-assistant-friendly alerts only for impactful issues (15+ min
+  delays, road closures, major crashes, faster alternate routes, or hazardous
+  weather at your estimated arrival time). Use whenever the user asks to watch
+  a drive/road trip, check traffic or weather ahead on a route, find hotels,
+  food, gas, or stops along a route, check trip status, or stop road-trip
+  monitoring.
 ---
 
 # Route Scout — Road-Trip Traffic, Incident & Weather Monitor
@@ -77,15 +79,32 @@ waypoint's weather is forecasted for your estimated arrival time there,
 to test a specific corridor, `--json` for structured output, and `--notify` to
 also push the briefing to Telegram.
 
-### 3. Check status or stop monitoring
+### 3. Find hotels, food, gas, or stops along the route
+Uses **Google Places API (New) — Search Along Route** (`places:searchText` with `searchAlongRouteParameters` + `routingSummaries`) along the active trip's route (or `--origin`/`--destination`), returning Google ratings, review counts, miles ahead, estimated arrival time, distance off route, detour minutes, street address, and phone number.
+
+```bash
+python3 scripts/route_scout.py find "Marriott" \
+  --hours 6-11 \
+  --min-rating 4.0 \
+  --max-off-route 5 \
+  --limit 10 \
+  --sort route
+```
+
+Optional flags:
+- `--hours 6-11` (or `--hours 2` for next 2 hrs) / `--miles 300-600` (or `--miles 100` for next 100 mi) — restrict search to a specific stretch of the drive (when `--use-live` is active and no window is given, defaults to the upcoming lookahead stretch ahead of live GPS)
+- `--min-rating <float>`, `--max-off-route <miles>` (default `5`; `0` = unlimited), `--open-now`, `--sort route|rating|detour`, `--limit <1-20>`, `--use-live`, `--notify`, `--json`
+- Note: Places API returns ratings, detour times, addresses, and phone numbers (not live nightly hotel room rates or availability).
+
+### 4. Check status or stop monitoring
 ```bash
 python3 scripts/route_scout.py status
 python3 scripts/route_scout.py stop --notify
 ```
 
 When using the bundled Telegram listener (`scripts/telegram_listener.py`), users
-can also run `/trip status`, `/trip check`, and `/trip stop` directly inside
-Telegram.
+can also run `/trip status`, `/trip check`, `/trip find <query> [6-11h|100mi|4+|open]`,
+and `/trip stop` directly inside Telegram.
 
 ## Alert Thresholds & Guardrails
 - **Defaults:** 200 miles ahead, 15+ min delay, any interstate road closure, major/moderate crashes, faster alternate routes saving 15+ min, and NWS winter/ice/fog/storm/flood/high-wind warnings (filtering out non-driving alerts like Freeze Watches/Frost Advisories and off-interstate local ramp closures).

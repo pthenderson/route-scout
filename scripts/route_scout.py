@@ -38,6 +38,7 @@ NWS_CACHE_FILE = CONFIG_DIR / "nws_grid_cache.json"
 DEFAULT_NWS_USER_AGENT = "RouteScout/1.0 (personal-roadtrip-monitor; contact=local)"
 
 ROUTES_API_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
+PLACES_TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 TOMTOM_INCIDENTS_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
 NWS_ALERTS_URL = "https://api.weather.gov/alerts/active"
 GMP_SOLUTION_ID = "gmp_git_agentskills_v1"
@@ -198,6 +199,92 @@ def decode_polyline(encoded: str) -> list[tuple[float, float]]:
                 lat += delta
         points.append((lat / 1e5, lng / 1e5))
     return points
+
+
+def encode_polyline(points: list[tuple[float, float]]) -> str:
+    """Encode [(lat, lng), ...] into a Google encoded polyline string."""
+    def _encode_val(v: int) -> str:
+        v = ~(v << 1) if v < 0 else (v << 1)
+        chunks: list[str] = []
+        while v >= 0x20:
+            chunks.append(chr((0x20 | (v & 0x1F)) + 63))
+            v >>= 5
+        chunks.append(chr(v + 63))
+        return "".join(chunks)
+
+    out: list[str] = []
+    prev_lat = 0
+    prev_lng = 0
+    for lat, lng in points:
+        ilat = int(round(lat * 1e5))
+        ilng = int(round(lng * 1e5))
+        out.append(_encode_val(ilat - prev_lat))
+        out.append(_encode_val(ilng - prev_lng))
+        prev_lat, prev_lng = ilat, ilng
+    return "".join(out)
+
+
+def slice_route_segment(
+    points: list[tuple[float, float]],
+    cum_miles: list[float],
+    start_miles: float,
+    end_miles: float,
+    max_points: int = 180,
+) -> tuple[list[tuple[float, float]], float, float]:
+    """Slice a polyline to [start_miles, end_miles] and downsample to <= max_points.
+
+    Returns (downsampled_points, actual_start_miles, actual_end_miles).
+    """
+    if not points or not cum_miles:
+        return [], 0.0, 0.0
+    total_mi = cum_miles[-1]
+    lo = max(0.0, min(start_miles, total_mi))
+    hi = total_mi if end_miles <= 0 else max(lo, min(end_miles, total_mi))
+
+    seg_pts: list[tuple[float, float]] = []
+    seg_mi: list[float] = []
+    for pt, d in zip(points, cum_miles):
+        if lo <= d <= hi:
+            seg_pts.append(pt)
+            seg_mi.append(d)
+
+    if len(seg_pts) < 2:
+        # Pick nearest points around lo..hi
+        start_idx = min(range(len(cum_miles)), key=lambda i: abs(cum_miles[i] - lo))
+        end_idx = min(range(len(cum_miles)), key=lambda i: abs(cum_miles[i] - hi))
+        if end_idx <= start_idx:
+            end_idx = min(len(points) - 1, start_idx + 1)
+            start_idx = max(0, end_idx - 1)
+        seg_pts = points[start_idx : end_idx + 1]
+        seg_mi = cum_miles[start_idx : end_idx + 1]
+
+    actual_start = seg_mi[0]
+    actual_end = seg_mi[-1]
+    if len(seg_pts) > max_points and max_points >= 2:
+        n = len(seg_pts)
+        idxs = [int(round(i * (n - 1) / (max_points - 1))) for i in range(max_points)]
+        sparse = [seg_pts[i] for i in dict.fromkeys(idxs)]
+        return sparse, actual_start, actual_end
+    return seg_pts, actual_start, actual_end
+
+
+def parse_range_spec(spec: str | None) -> tuple[float, float] | None:
+    """Parse '6-11', '6..11', or '150' into (min_val, max_val). Returns None if empty."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    # Strip trailing units like 'h', 'hr', 'hrs', 'mi', 'miles'
+    cleaned = re.sub(r"\s*(hours?|hrs?|h|miles?|mi)\b", "", raw, flags=re.IGNORECASE).strip()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:-|to|\.\.)\s*(\d+(?:\.\d+)?)$", cleaned, flags=re.IGNORECASE)
+    if m:
+        lo, hi = float(m.group(1)), float(m.group(2))
+        if hi < lo:
+            lo, hi = hi, lo
+        return lo, hi
+    m_single = re.match(r"^(\d+(?:\.\d+)?)$", cleaned)
+    if m_single:
+        return 0.0, float(m_single.group(1))
+    raise ValueError(f"Invalid range '{spec}'. Use e.g. '6-11' or '150'.")
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -483,6 +570,44 @@ class AlertIssue:
         }
 
 
+@dataclass
+class PlaceStop:
+    place_id: str
+    name: str
+    address: str
+    phone: str
+    rating: float | None
+    review_count: int | None
+    open_now: bool | None
+    miles_ahead: float
+    eta_seconds: float
+    eta_iso: str
+    off_route_miles: float
+    detour_minutes: float | None
+    detour_miles: float | None
+    lat: float
+    lon: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "place_id": self.place_id,
+            "name": self.name,
+            "address": self.address,
+            "phone": self.phone,
+            "rating": self.rating,
+            "review_count": self.review_count,
+            "open_now": self.open_now,
+            "miles_ahead": round(self.miles_ahead, 1),
+            "eta_seconds": int(round(self.eta_seconds)),
+            "eta_iso": self.eta_iso,
+            "off_route_miles": round(self.off_route_miles, 2),
+            "detour_minutes": round(self.detour_minutes, 1) if self.detour_minutes is not None else None,
+            "detour_miles": round(self.detour_miles, 1) if self.detour_miles is not None else None,
+            "lat": round(self.lat, 5),
+            "lon": round(self.lon, 5),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Provider 1: Google Maps Routes API (computeRoutes)
 # ---------------------------------------------------------------------------
@@ -644,6 +769,207 @@ def estimate_arrival_time(
 ) -> datetime:
     """Estimate arrival datetime at a point miles_ahead from anchor_dt."""
     return anchor_dt + timedelta(seconds=estimate_eta_seconds(miles_ahead, primary, fallback_mph=fallback_mph))
+
+
+def estimate_miles_at_seconds(
+    target_seconds: float,
+    primary: RouteSummary | None,
+    fallback_mph: float = 60.0,
+) -> float:
+    """Inverse of estimate_eta_seconds: map elapsed drive seconds to miles along primary."""
+    if target_seconds <= 0.0:
+        return 0.0
+    if primary and primary.step_profile and len(primary.step_profile) >= 2:
+        profile = primary.step_profile
+        if target_seconds >= profile[-1][1]:
+            return profile[-1][0]
+        for (m0, s0), (m1, s1) in zip(profile, profile[1:]):
+            if s0 <= target_seconds <= s1:
+                if s1 <= s0:
+                    return m1
+                frac = (target_seconds - s0) / (s1 - s0)
+                return m0 + frac * (m1 - m0)
+    if primary and primary.distance_miles > 0 and primary.duration_sec > 0:
+        return min(primary.distance_miles, (target_seconds / primary.duration_sec) * primary.distance_miles)
+    return (target_seconds / 3600.0) * max(fallback_mph, 1.0)
+
+
+def fetch_places_along_route(
+    api_key: str,
+    query: str,
+    primary: RouteSummary,
+    anchor_dt: datetime,
+    start_miles: float = 0.0,
+    end_miles: float = 0.0,
+    min_rating: float | None = None,
+    max_off_route_miles: float = 5.0,
+    open_now: bool = False,
+    limit: int = 8,
+    sort_by: str = "route",
+) -> list[PlaceStop]:
+    """Search Google Places API (New) along a sliced corridor of primary route."""
+    if not primary.points or not primary.cum_miles:
+        return []
+
+    total_mi = primary.cum_miles[-1]
+    win_start = max(0.0, min(start_miles, total_mi))
+    win_end = total_mi if end_miles <= 0 else max(win_start, min(end_miles, total_mi))
+    if win_end - win_start < 1.0:
+        win_end = min(total_mi, win_start + 25.0)
+
+    seg_pts, actual_start_mi, actual_end_mi = slice_route_segment(
+        primary.points, primary.cum_miles, win_start, win_end, max_points=180
+    )
+    if len(seg_pts) < 2:
+        return []
+
+    enc = encode_polyline(seg_pts)
+    request_count = min(20, max(limit * 2, 15))
+    body: dict[str, Any] = {
+        "textQuery": query,
+        "maxResultCount": request_count,
+        "searchAlongRouteParameters": {
+            "polyline": {"encodedPolyline": enc},
+        },
+        "routingParameters": {
+            "origin": {"latitude": seg_pts[0][0], "longitude": seg_pts[0][1]},
+            "travelMode": "DRIVE",
+        },
+    }
+    if min_rating is not None and min_rating > 0:
+        # Google Places API accepts minRating in 0.5 increments between 0.0 and 5.0
+        snapped = max(0.0, min(5.0, math.floor(min_rating * 2.0) / 2.0))
+        if snapped > 0:
+            body["minRating"] = snapped
+    if open_now:
+        body["openNow"] = True
+
+    field_mask = ",".join([
+        "places.id",
+        "places.displayName",
+        "places.shortFormattedAddress",
+        "places.formattedAddress",
+        "places.location",
+        "places.rating",
+        "places.userRatingCount",
+        "places.nationalPhoneNumber",
+        "places.currentOpeningHours.openNow",
+        "places.businessStatus",
+        "routingSummaries",
+    ])
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": field_mask,
+        "X-Goog-Maps-Solution-ID": GMP_SOLUTION_ID,
+    }
+    resp = http_json(PLACES_TEXT_SEARCH_URL, method="POST", headers=headers, body=body, timeout=20)
+    places = resp.get("places") or []
+    summaries = resp.get("routingSummaries") or []
+
+    # Compute baseline static duration & distance for the sliced segment to estimate detour
+    seg_live_sec = max(
+        0.0,
+        estimate_eta_seconds(actual_end_mi, primary) - estimate_eta_seconds(actual_start_mi, primary),
+    )
+    static_ratio = (
+        (primary.static_duration_sec / primary.duration_sec)
+        if primary.duration_sec > 0 and primary.static_duration_sec > 0
+        else 1.0
+    )
+    seg_baseline_sec = seg_live_sec * static_ratio
+    seg_baseline_mi = max(0.0, actual_end_mi - actual_start_mi)
+
+    stops: list[PlaceStop] = []
+    seen_ids: set[str] = set()
+    for idx, pl in enumerate(places):
+        pid = str(pl.get("id") or "")
+        if pid and pid in seen_ids:
+            continue
+        status = str(pl.get("businessStatus") or "")
+        if status in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+            continue
+
+        loc = pl.get("location") or {}
+        if "latitude" not in loc or "longitude" not in loc:
+            continue
+        lat = float(loc["latitude"])
+        lon = float(loc["longitude"])
+
+        rating_val = pl.get("rating")
+        rating = float(rating_val) if isinstance(rating_val, (int, float)) else None
+        if min_rating is not None and (rating is None or rating < min_rating):
+            continue
+
+        off_mi, ahead_mi = nearest_route_match(lat, lon, primary.points, primary.cum_miles)
+        if max_off_route_miles > 0 and off_mi > max_off_route_miles:
+            continue
+        # Keep within requested corridor bounds (with 5-mi tolerance for boundary exits)
+        if ahead_mi < max(0.0, win_start - 5.0) or ahead_mi > win_end + 5.0:
+            continue
+
+        detour_min: float | None = None
+        detour_mi: float | None = None
+        if idx < len(summaries):
+            legs = summaries[idx].get("legs") or []
+            if len(legs) >= 2:
+                tot_sec = sum(parse_duration_seconds(l.get("duration")) for l in legs)
+                tot_mi = sum(float(l.get("distanceMeters") or 0.0) for l in legs) / 1609.344
+                if seg_baseline_sec > 0 and tot_sec > 0:
+                    detour_min = max(0.0, (tot_sec - seg_baseline_sec) / 60.0)
+                if seg_baseline_mi > 0 and tot_mi > 0:
+                    detour_mi = max(0.0, tot_mi - seg_baseline_mi)
+
+        eta_sec = estimate_eta_seconds(ahead_mi, primary)
+        eta_dt = anchor_dt + timedelta(seconds=eta_sec)
+        name = str((pl.get("displayName") or {}).get("text") or "Unnamed place").strip()
+        addr = str(pl.get("shortFormattedAddress") or pl.get("formattedAddress") or "").strip()
+        addr = re.sub(r",?\s*USA$", "", addr)
+        phone = str(pl.get("nationalPhoneNumber") or "").strip()
+        reviews = pl.get("userRatingCount")
+        review_count = int(reviews) if isinstance(reviews, (int, float)) else None
+        open_state = (pl.get("currentOpeningHours") or {}).get("openNow")
+        open_flag = bool(open_state) if isinstance(open_state, bool) else None
+
+        if pid:
+            seen_ids.add(pid)
+        stops.append(
+            PlaceStop(
+                place_id=pid,
+                name=name,
+                address=addr,
+                phone=phone,
+                rating=rating,
+                review_count=review_count,
+                open_now=open_flag,
+                miles_ahead=ahead_mi,
+                eta_seconds=eta_sec,
+                eta_iso=eta_dt.isoformat(),
+                off_route_miles=off_mi,
+                detour_minutes=detour_min,
+                detour_miles=detour_mi,
+                lat=lat,
+                lon=lon,
+            )
+        )
+
+    if sort_by == "rating":
+        stops.sort(key=lambda s: (-(s.rating or 0.0), -(s.review_count or 0), s.off_route_miles))
+        return stops[:limit]
+    if sort_by == "detour":
+        stops.sort(
+            key=lambda s: (
+                s.detour_minutes if s.detour_minutes is not None else s.off_route_miles * 3.0,
+                s.off_route_miles,
+                s.miles_ahead,
+            )
+        )
+        return stops[:limit]
+
+    # Default 'route' order: keep Google's top corridor-spread matches up to limit, then sort by milepost
+    selected = stops[:limit]
+    selected.sort(key=lambda s: s.miles_ahead)
+    return selected
 
 
 def fetch_google_routes(
@@ -1881,6 +2207,85 @@ def format_briefing_message(
     return "\n".join(lines)
 
 
+def format_exact_eta(iso_str: str, now: datetime | None = None) -> str:
+    """Format an arrival timestamp to the nearest 5 minutes (e.g. 'Sat 5:45 PM' or '3:15 PM')."""
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return ""
+    ref = now if now is not None else datetime.now().astimezone()
+    if dt.tzinfo is not None:
+        ref = ref.astimezone(dt.tzinfo)
+    # Round to nearest 5 minutes
+    mins_total = dt.hour * 60 + dt.minute + (1 if dt.second >= 30 else 0)
+    rounded_mins = int(round(mins_total / 5.0) * 5)
+    day_carry, rem_mins = divmod(rounded_mins, 24 * 60)
+    base = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=day_carry, minutes=rem_mins)
+    hour = base.strftime("%I").lstrip("0") or "12"
+    ampm = base.strftime("%p")
+    clock = f"{hour}:{base.strftime('%M')} {ampm}" if base.minute else f"{hour} {ampm}"
+    day_diff = (base.date() - ref.date()).days
+    if day_diff == 0:
+        return clock
+    if 0 < day_diff <= 6:
+        return f"{base.strftime('%a')} {clock}"
+    return f"{base.strftime('%b')} {base.day} {clock}"
+
+
+def format_find_message(
+    query: str,
+    trip_name: str,
+    primary: RouteSummary | None,
+    stops: list[PlaceStop],
+    window_label: str,
+    departure_label: str | None = None,
+) -> str:
+    """Easy-to-read, Siri-friendly list of stops along the active route."""
+    lines = [f"Route Scout Find: {query}"]
+    meta: list[str] = [trip_name]
+    if primary:
+        meta.append(f"via {primary.description}")
+    if window_label:
+        meta.append(window_label)
+    lines.append(" — ".join(meta))
+    if departure_label:
+        lines.append(f"Planned Departure: {departure_label}")
+
+    if not stops:
+        lines.append("")
+        lines.append("No matching places found in that stretch of the route.")
+        return "\n".join(lines)
+
+    lines.append("")
+    for idx, st in enumerate(stops, start=1):
+        rating_str = ""
+        if st.rating is not None:
+            rev = f" ({st.review_count:,})" if st.review_count else ""
+            rating_str = f" — {st.rating:.1f} stars{rev}"
+        open_str = ""
+        if st.open_now is True:
+            open_str = " [Open]"
+        elif st.open_now is False:
+            open_str = " [Closed]"
+        lines.append(f"{idx}. {st.name}{rating_str}{open_str}")
+
+        eta_str = format_exact_eta(st.eta_iso)
+        drive_str = format_duration(int(round(st.eta_seconds)))
+        detour_bits: list[str] = [f"{st.off_route_miles:.1f} mi off route"]
+        if st.detour_minutes is not None and st.detour_minutes >= 1.0:
+            detour_bits.append(f"+{int(round(st.detour_minutes))} min detour")
+        eta_part = f" ({drive_str}, est. {eta_str})" if eta_str else f" ({drive_str})"
+        lines.append(f"   {st.miles_ahead:,.0f} mi ahead{eta_part} | {', '.join(detour_bits)}")
+
+        detail_bits = [b for b in (st.address, st.phone) if b]
+        if detail_bits:
+            lines.append(f"   {' | '.join(detail_bits)}")
+
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Core Evaluation Pipeline
 # ---------------------------------------------------------------------------
@@ -2172,6 +2577,142 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_find(args: argparse.Namespace) -> int:
+    env = load_runtime_env()
+    google_key = (env.get("GOOGLE_MAPS_API_KEY") or "").strip()
+    if not google_key:
+        print("Error: GOOGLE_MAPS_API_KEY is required in ~/.config/route-scout/.env for 'find'.", file=sys.stderr)
+        return 2
+
+    trip = read_json(TRIP_FILE) or {}
+    origin_arg = args.origin or trip.get("origin") or env.get("ROUTE_SCOUT_DEFAULT_ORIGIN") or ""
+    dest_arg = args.destination or trip.get("destination")
+    if not dest_arg:
+        print("Error: --destination is required when no active trip is configured.", file=sys.stderr)
+        return 2
+
+    if args.use_live and trip:
+        origin, loc_label, _ = resolve_live_origin(trip)
+    else:
+        origin, loc_label = origin_arg, origin_arg
+
+    if not origin:
+        print(
+            "Error: --origin is required (or set ROUTE_SCOUT_DEFAULT_ORIGIN in ~/.config/route-scout/.env).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.departure_time is not None and args.departure_time.strip():
+        if parse_departure_time(args.departure_time) is None:
+            print(
+                f"Error: invalid --departure-time '{args.departure_time}'. Use ISO-8601, e.g. 2026-12-26T10:00:00-05:00.",
+                file=sys.stderr,
+            )
+            return 2
+
+    departure_time = (
+        args.departure_time
+        if args.departure_time is not None
+        else (trip.get("departure_time") if not args.destination else None)
+    )
+    using_live = loc_label.startswith("Live GPS")
+    anchor_dt, is_future_dep = resolve_anchor_time(departure_time, using_live_gps=using_live)
+
+    try:
+        miles_range = parse_range_spec(args.miles)
+        hours_range = parse_range_spec(args.hours)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    query = " ".join(args.query).strip()
+    if not query:
+        print("Error: search query cannot be empty.", file=sys.stderr)
+        return 2
+
+    routes = fetch_google_routes(
+        api_key=google_key,
+        origin=origin,
+        destination=dest_arg,
+        intermediates=args.via or (trip.get("intermediates") if not args.destination else None),
+        avoid_tolls=args.avoid_tolls or bool(trip.get("avoid_tolls", False) if not args.destination else False),
+        avoid_highways=args.avoid_highways or bool(trip.get("avoid_highways", False) if not args.destination else False),
+    )
+    if not routes:
+        print("Error: could not compute route.", file=sys.stderr)
+        return 1
+
+    primary = routes[0]
+    total_mi = primary.distance_miles
+    start_mi = 0.0
+    end_mi = total_mi
+    window_label = f"Full route ({total_mi:,.0f} mi)"
+
+    if hours_range is not None:
+        h_lo, h_hi = hours_range
+        start_mi = estimate_miles_at_seconds(h_lo * 3600.0, primary)
+        end_mi = estimate_miles_at_seconds(h_hi * 3600.0, primary)
+        if h_lo > 0:
+            window_label = f"{h_lo:g}-{h_hi:g} hrs ahead"
+        else:
+            window_label = f"Next {h_hi:g} hrs"
+    elif miles_range is not None:
+        m_lo, m_hi = miles_range
+        start_mi = m_lo
+        end_mi = m_hi
+        if m_lo > 0:
+            window_label = f"Miles {m_lo:g}-{m_hi:g}"
+        else:
+            window_label = f"Next {m_hi:g} mi"
+    elif using_live:
+        # While actively driving, default to upcoming lookahead corridor
+        default_la = min(200.0, float(trip.get("lookahead_miles", 150.0) or 150.0))
+        start_mi = 0.0
+        end_mi = min(total_mi, default_la)
+        window_label = f"Next {end_mi:.0f} mi ahead"
+
+    stops = fetch_places_along_route(
+        api_key=google_key,
+        query=query,
+        primary=primary,
+        anchor_dt=anchor_dt,
+        start_miles=start_mi,
+        end_miles=end_mi,
+        min_rating=args.min_rating,
+        max_off_route_miles=args.max_off_route,
+        open_now=args.open_now,
+        limit=max(1, min(20, args.limit)),
+        sort_by=args.sort,
+    )
+
+    name = args.name or trip.get("name") or dest_arg
+    dep_label = format_short_time(anchor_dt.isoformat()) if is_future_dep else None
+    msg = format_find_message(
+        query=query,
+        trip_name=name,
+        primary=primary,
+        stops=stops,
+        window_label=window_label,
+        departure_label=dep_label,
+    )
+    print(msg)
+
+    if args.json:
+        print("\n---JSON---")
+        print(json.dumps({
+            "query": query,
+            "route": primary.description,
+            "window": window_label,
+            "count": len(stops),
+            "places": [s.to_dict() for s in stops],
+        }, indent=2))
+
+    if args.notify:
+        send_telegram_message(msg, env)
+    return 0
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     env = load_runtime_env()
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -2405,7 +2946,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
     live = read_json(LIVE_LOC_FILE)
 
     print("Route Scout Status")
-    print(f"  Google Routes API key: {'configured' if env.get('GOOGLE_MAPS_API_KEY') else 'MISSING'}")
+    print(f"  Google Routes/Places:  {'configured' if env.get('GOOGLE_MAPS_API_KEY') else 'MISSING'}")
     print(f"  TomTom Incidents key:  {'configured' if env.get('TOMTOM_API_KEY') else 'MISSING'}")
     print(f"  NWS Weather Alerts:    ready (no key needed)")
     print(f"  Telegram alerts:       {'configured' if env.get('TELEGRAM_BOT_TOKEN') else 'not configured (optional)'}")
@@ -2480,6 +3021,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--notify", action="store_true", help="Also send briefing to Telegram")
     p_check.add_argument("--json", action="store_true", help="Append JSON issues output")
     p_check.set_defaults(func=cmd_check)
+
+    p_find = sub.add_parser("find", help="Find hotels, food, gas, or stops along your route using Google Places API.")
+    p_find.add_argument("query", nargs="+", help="What to search for (e.g. 'Marriott', 'coffee', 'Chick-fil-A', 'EV charger')")
+    p_find.add_argument("--origin", help="Origin address or 'lat,lng' (defaults to active trip)")
+    p_find.add_argument("--destination", help="Destination address or 'lat,lng' (defaults to active trip)")
+    p_find.add_argument("--name", help="Friendly trip name")
+    p_find.add_argument("--via", action="append", help="Optional intermediate waypoint(s)")
+    p_find.add_argument("--miles", help="Mile window along route, e.g. '450-750' or '150'")
+    p_find.add_argument("--hours", help="Drive-time window along route, e.g. '6-11' or '2'")
+    p_find.add_argument("--min-rating", type=float, default=None, help="Minimum Google rating (e.g. 4.0)")
+    p_find.add_argument("--max-off-route", type=float, default=5.0, help="Max miles off route (default: 5; 0 = unlimited)")
+    p_find.add_argument("--open-now", action="store_true", help="Only show places open right now")
+    p_find.add_argument("--limit", type=int, default=8, help="Max results to return (default: 8, max: 20)")
+    p_find.add_argument("--sort", choices=("route", "rating", "detour"), default="route", help="Sort order (default: route)")
+    p_find.add_argument("--avoid-tolls", action="store_true")
+    p_find.add_argument("--avoid-highways", action="store_true")
+    p_find.add_argument("--use-live", action="store_true", help="Use active Telegram Live Location if available")
+    p_find.add_argument("--departure-time", default=None, help="Planned departure time in ISO-8601 for arrival ETAs")
+    p_find.add_argument("--notify", action="store_true", help="Also send results to Telegram")
+    p_find.add_argument("--json", action="store_true", help="Append JSON results output")
+    p_find.set_defaults(func=cmd_find)
 
     p_start = sub.add_parser("start", help="Start recurring monitoring for a trip.")
     p_start.add_argument("--origin", default="", help="Fallback origin before Live Location starts (or set ROUTE_SCOUT_DEFAULT_ORIGIN)")
